@@ -71,53 +71,61 @@ function intermolecular_energy(d1::RigidDimer{T}, d2::RigidDimer{T}, sys::System
 end
 
 # ======================================================================
-# 3. Direct Sampling (Updated w/ Shell Volume Integration)
+# 3. Direct Sampling (Multithreaded)
 # ======================================================================
 
 function run_direct_sampling(sys::SystemParameters{T}, n_steps::Int, r_cut::T, dr::T) where T
     n_bins = ceil(Int, r_cut / dr)
+    nt = Threads.nthreads()
+    steps_per_thread = ceil(Int, n_steps / nt)
     
-    # We maintain two histograms: the real energy weight, and the ideal volume weight
-    hist_val_AA  = zeros(T, n_bins)
-    hist_norm_AA = zeros(T, n_bins)
+    # Thread-local storage to prevent memory race conditions
+    hist_val_AA_threads =[zeros(T, n_bins) for _ in 1:nt]
+    hist_norm_AA_threads = [zeros(T, n_bins) for _ in 1:nt]
     
-    rng = Xoshiro(42) 
+    println("   -> Running Direct Sampling on $nt threads...")
     
-    for _ in 1:n_steps
-        for n in 1:n_bins
-            r_com = n * dr
-            
-            # Place Dimer 1 at origin, random orientation
-            dir1 = random_direction(rng, T)
-            d1 = RigidDimer(SVector{3,T}(0,0,0), dir1)
-            
-            # Place Dimer 2 at distance r_com in random direction, random orientation
-            dir2 = random_direction(rng, T)
-            com2 = random_direction(rng, T) * r_com
-            d2 = RigidDimer(com2, dir2)
-            
-            E = intermolecular_energy(d1, d2, sys)
-            
-            # Core trick: Ideal volume weighting vs Real Boltzmann weighting
-            w_ideal = r_com^2
-            w_real  = exp(-sys.β * E) * w_ideal
-            
-            # Get site distances
-            A1, _ = site_positions(d1, sys.l)
-            A2, _ = site_positions(d2, sys.l)
-            
-            r_AA = norm(A1 .- A2)
-            idx_AA = ceil(Int, r_AA / dr)
-            
-            if 1 <= idx_AA <= n_bins
-                hist_val_AA[idx_AA]  += w_real
-                hist_norm_AA[idx_AA] += w_ideal
+    Threads.@threads for t in 1:nt
+        rng = Xoshiro(42 + t) # Independent RNG for each thread
+        
+        # Grab the local array for this thread
+        local_val = hist_val_AA_threads[t]
+        local_norm = hist_norm_AA_threads[t]
+        
+        for _ in 1:steps_per_thread
+            for n in 1:n_bins
+                r_com = n * dr
+                
+                dir1 = random_direction(rng, T)
+                d1 = RigidDimer(SVector{3,T}(0,0,0), dir1)
+                
+                dir2 = random_direction(rng, T)
+                com2 = random_direction(rng, T) * r_com
+                d2 = RigidDimer(com2, dir2)
+                
+                E = intermolecular_energy(d1, d2, sys)
+                
+                w_ideal = r_com^2
+                w_real  = exp(-sys.β * E) * w_ideal
+                
+                A1, _ = site_positions(d1, sys.l)
+                A2, _ = site_positions(d2, sys.l)
+                
+                r_AA = norm(A1 .- A2)
+                idx_AA = ceil(Int, r_AA / dr)
+                
+                if 1 <= idx_AA <= n_bins
+                    local_val[idx_AA]  += w_real
+                    local_norm[idx_AA] += w_ideal
+                end
             end
         end
     end
     
-    # Normalizing val / norm mathematically cancels the r'^2 and exact volume elements,
-    # meaning this naturally asymptotes to exactly 1.0!
+    # Reduce (sum) all thread-local histograms
+    hist_val_AA = sum(hist_val_AA_threads)
+    hist_norm_AA = sum(hist_norm_AA_threads)
+    
     g_AA = zeros(T, n_bins)
     for i in 1:n_bins
         if hist_norm_AA[i] > 0
@@ -204,29 +212,46 @@ function run_window(sys::SystemParameters{T}, r_min::T, r_mid::T, r_max::T, dr::
 end
 
 function run_window_sampling(sys::SystemParameters{T}, sim_r_cut::T, dr::T; win_width::T=3.0, overlap::T=1.5, n_steps::Int=500_000) where T
-    rng = Xoshiro(123)
-    # We simulate further out than we actually need to avoid right-boundary drops
     starts = range(2.0, step=win_width - overlap, stop=sim_r_cut - win_width)
+    num_windows = length(starts)
     n_total_bins = ceil(Int, (sim_r_cut + 5.0) / dr)
-    master_hist = zeros(T, n_total_bins)
     
-    println("Running Window 1: [$(starts[1]), $(starts[1] + win_width)] Å")
-    L_1, R_1 = run_window(sys, starts[1], starts[1] + overlap, starts[1] + win_width, dr, n_steps, rng)
+    # Storage for parallel results
+    L_hists = Vector{Vector{T}}(undef, num_windows)
+    R_hists = Vector{Vector{T}}(undef, num_windows)
     
-    master_hist[1:length(L_1)] .+= L_1
-    current_R = zeros(T, n_total_bins)
-    current_R[1:length(R_1)] .= R_1
+    println("   -> Simulating $num_windows windows in parallel across $(Threads.nthreads()) threads...")
     
-    for (i, r_min) in enumerate(starts[2:end])
+    # 1. PARALLEL SAMPLING PHASE
+    Threads.@threads for i in 1:num_windows
+        rng = Xoshiro(123 + i) # Independent RNG
+        
+        r_min = starts[i]
         r_max = r_min + win_width
         r_mid = r_min + overlap
-        println("Running Window $(i+1): [$r_min, $r_max] Å")
         
-        L_i_raw, R_i_raw = run_window(sys, r_min, r_mid, r_max, dr, n_steps, rng)
-        L_i = zeros(T, n_total_bins)
-        R_i = zeros(T, n_total_bins)
-        L_i[1:length(L_i_raw)] .= L_i_raw
-        R_i[1:length(R_i_raw)] .= R_i_raw
+        L_raw, R_raw = run_window(sys, r_min, r_mid, r_max, dr, n_steps, rng)
+        
+        # Pad to total bins locally
+        L_padded = zeros(T, n_total_bins)
+        R_padded = zeros(T, n_total_bins)
+        L_padded[1:length(L_raw)] .= L_raw
+        R_padded[1:length(R_raw)] .= R_raw
+        
+        L_hists[i] = L_padded
+        R_hists[i] = R_padded
+    end
+    
+    println("   -> Stitching windows sequentially...")
+    
+    # 2. SEQUENTIAL STITCHING PHASE
+    master_hist = zeros(T, n_total_bins)
+    master_hist .+= L_hists[1]
+    current_R = R_hists[1]
+    
+    for i in 2:num_windows
+        L_i = L_hists[i]
+        R_i = R_hists[i]
         
         num, den = zero(T), zero(T)
         for j in 1:n_total_bins
@@ -248,7 +273,7 @@ function run_window_sampling(sys::SystemParameters{T}, sim_r_cut::T, dr::T; win_
             elseif v2 == 0 && v1 > 0
                 C_i[j] = v1
             elseif v1 > 0 && v2 > 0
-                denom = v1 + alpha^2 * (L_i[j]) 
+                denom = v1 + alpha^2 * L_i[j] 
                 beta = (alpha^2 * L_i[j]) / denom
                 C_i[j] = beta * v1 + (1 - beta) * v2
             end
