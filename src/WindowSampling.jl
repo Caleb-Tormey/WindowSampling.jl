@@ -26,11 +26,12 @@ struct SystemParameters{T<:AbstractFloat}
     σ::T             
     l::T             
     β::T             
+    repulsive_only::Bool # NEW FLAG
     
-    function SystemParameters(T_K::T, ϵ::T, σ::T, l::T) where T
+    function SystemParameters(T_K::T, ϵ::T, σ::T, l::T; repulsive_only::Bool=false) where T
         k_B = T(0.0019872041) 
         β = 1.0 / (k_B * T_K)
-        new{T}(T_K, ϵ, σ, l, β)
+        new{T}(T_K, ϵ, σ, l, β, repulsive_only)
     end
 end
 
@@ -58,12 +59,25 @@ function intermolecular_energy(d1::RigidDimer{T}, d2::RigidDimer{T}, sys::System
     
     E = zero(T)
     σ2 = sys.σ^2
+    
+    # The WCA cutoff distance squared: (2^(1/6) * σ)^2 = 2^(1/3) * σ^2
+    cut2 = (T(2)^(T(1)/T(3))) * σ2 
+
     for p1 in (A1, B1)
         for p2 in (A2, B2)
             r2 = sum(abs2, p1 .- p2)
             if r2 > 0.1 
-                r6 = (σ2 / r2)^3
-                E += 4 * sys.ϵ * (r6^2 - r6)
+                if sys.repulsive_only
+                    # WCA fully repulsive LJ
+                    if r2 < cut2
+                        r6 = (σ2 / r2)^3
+                        E += 4 * sys.ϵ * (r6^2 - r6) + sys.ϵ
+                    end
+                else
+                    # Standard full LJ
+                    r6 = (σ2 / r2)^3
+                    E += 4 * sys.ϵ * (r6^2 - r6)
+                end
             end
         end
     end
@@ -293,7 +307,8 @@ end
 
 function generate_final_results()
     T_type = Float64
-    sys = SystemParameters(T_type(65.0), T_type(0.07398), T_type(3.314), T_type(1.1))
+    #sys = SystemParameters(T_type(65.0), T_type(0.07398), T_type(3.314), T_type(1.1)) # Full LJ
+    sys = SystemParameters(T_type(65.0), T_type(0.07398), T_type(3.314), T_type(1.1); repulsive_only=true) # WCA repulsive-only
     
     dr = 0.1
     # We want valid data strictly up to 20.0
