@@ -7,7 +7,7 @@ using Plots
 using DataFrames
 using CSV
 using Printf
-using Statistics  # Added to fix 'mean' not defined
+using Statistics
 
 # ======================================================================
 # 1. Core Abstract Interfaces & Types
@@ -71,50 +71,61 @@ function intermolecular_energy(d1::RigidDimer{T}, d2::RigidDimer{T}, sys::System
 end
 
 # ======================================================================
-# 3. Direct Sampling
+# 3. Direct Sampling (Updated w/ Shell Volume Integration)
 # ======================================================================
 
-function run_direct_sampling(sys::SystemParameters{T}, n_steps::Int, r_cut::T, r_sphere::T, dr::T) where T
-    n_bins = ceil(Int, r_sphere / dr)
-    hist_AA = zeros(T, n_bins)
+function run_direct_sampling(sys::SystemParameters{T}, n_steps::Int, r_cut::T, dr::T) where T
+    n_bins = ceil(Int, r_cut / dr)
+    
+    # We maintain two histograms: the real energy weight, and the ideal volume weight
+    hist_val_AA  = zeros(T, n_bins)
+    hist_norm_AA = zeros(T, n_bins)
     
     rng = Xoshiro(42) 
-    d1 = RigidDimer(SVector{3,T}(0,0,0), SVector{3,T}(0,0,1))
     
     for _ in 1:n_steps
-        dir2 = random_direction(rng, T)
-        r_com = cbrt(rand(rng, T)) * r_sphere 
-        com2 = dir2 * r_com
-        
-        d1 = RigidDimer(d1.com, random_direction(rng, T))
-        d2 = RigidDimer(com2, random_direction(rng, T))
-        
-        E = intermolecular_energy(d1, d2, sys)
-        weight = exp(-sys.β * E)
-        
-        A1, _ = site_positions(d1, sys.l)
-        A2, _ = site_positions(d2, sys.l)
-        
-        r_AA = norm(A1 .- A2)
-        idx = ceil(Int, r_AA / dr)
-        if 1 <= idx <= n_bins
-            hist_AA[idx] += weight
+        for n in 1:n_bins
+            r_com = n * dr
+            
+            # Place Dimer 1 at origin, random orientation
+            dir1 = random_direction(rng, T)
+            d1 = RigidDimer(SVector{3,T}(0,0,0), dir1)
+            
+            # Place Dimer 2 at distance r_com in random direction, random orientation
+            dir2 = random_direction(rng, T)
+            com2 = random_direction(rng, T) * r_com
+            d2 = RigidDimer(com2, dir2)
+            
+            E = intermolecular_energy(d1, d2, sys)
+            
+            # Core trick: Ideal volume weighting vs Real Boltzmann weighting
+            w_ideal = r_com^2
+            w_real  = exp(-sys.β * E) * w_ideal
+            
+            # Get site distances
+            A1, _ = site_positions(d1, sys.l)
+            A2, _ = site_positions(d2, sys.l)
+            
+            r_AA = norm(A1 .- A2)
+            idx_AA = ceil(Int, r_AA / dr)
+            
+            if 1 <= idx_AA <= n_bins
+                hist_val_AA[idx_AA]  += w_real
+                hist_norm_AA[idx_AA] += w_ideal
+            end
         end
     end
     
+    # Normalizing val / norm mathematically cancels the r'^2 and exact volume elements,
+    # meaning this naturally asymptotes to exactly 1.0!
+    g_AA = zeros(T, n_bins)
     for i in 1:n_bins
-        r = (i - 0.5) * dr
-        vol = 4 * π * r^2 * dr
-        hist_AA[i] /= (vol * n_steps)
+        if hist_norm_AA[i] > 0
+            g_AA[i] = hist_val_AA[i] / hist_norm_AA[i]
+        end
     end
     
-    # Normalize securely in a known flat region (e.g., 14 to 17 Å)
-    idx_14 = floor(Int, 14.0 / dr)
-    idx_17 = floor(Int, 17.0 / dr)
-    scale = mean(hist_AA[idx_14:idx_17])
-    hist_AA .*= (scale > 0 ? 1.0 / scale : 1.0)
-    
-    return hist_AA
+    return g_AA
 end
 
 # ======================================================================
@@ -126,19 +137,23 @@ function run_window(sys::SystemParameters{T}, r_min::T, r_mid::T, r_max::T, dr::
     hist_L = zeros(T, n_bins)
     hist_R = zeros(T, n_bins)
     
-    # Burn-in to find reasonable energy
     r_com_curr = r_mid
     d1 = RigidDimer(SVector{3,T}(0,0,0), random_direction(rng, T))
     d2 = RigidDimer(SVector{3,T}(r_com_curr, 0, 0), random_direction(rng, T))
     E_curr = intermolecular_energy(d1, d2, sys)
     
     M_total = 0
+    in_bounds_attempts = 0
+    accepted_moves = 0
+    oob_rejections = 0
+    
     for step in 1:n_steps
         shift = (rand(rng, SVector{3,T}) .- 0.5) .* 1.0
         new_com2 = d2.com + shift
         new_r_com = norm(new_com2)
         
         if r_min <= new_r_com <= r_max
+            in_bounds_attempts += 1
             d1_prop = RigidDimer(d1.com, random_direction(rng, T))
             d2_prop = RigidDimer(new_com2, random_direction(rng, T))
             E_prop = intermolecular_energy(d1_prop, d2_prop, sys)
@@ -149,11 +164,13 @@ function run_window(sys::SystemParameters{T}, r_min::T, r_mid::T, r_max::T, dr::
                 d2 = d2_prop
                 E_curr = E_prop
                 r_com_curr = new_r_com
+                accepted_moves += 1
             end
+        else
+            oob_rejections += 1
         end
         
-        # Burn-in phase completed
-        if step > 5000 && step % 10 == 0
+        if step > 10_000 && step % 50 == 0
             M_total += 1
             A1, _ = site_positions(d1, sys.l)
             A2, _ = site_positions(d2, sys.l)
@@ -170,7 +187,10 @@ function run_window(sys::SystemParameters{T}, r_min::T, r_mid::T, r_max::T, dr::
         end
     end
     
-    # Volume normalization
+    # Print statistics for sanity check
+    acc_rate = in_bounds_attempts > 0 ? (accepted_moves / in_bounds_attempts) * 100 : 0.0
+    @printf("   -> Acc: %.1f%% | OOB Rejects: %.1f%%\n", acc_rate, (oob_rejections / n_steps) * 100)
+    
     for i in 1:n_bins
         r = (i - 0.5) * dr
         if r > 0
@@ -183,17 +203,16 @@ function run_window(sys::SystemParameters{T}, r_min::T, r_mid::T, r_max::T, dr::
     return hist_L, hist_R
 end
 
-function run_window_sampling(sys::SystemParameters{T}, r_cut::T, dr::T; win_width::T=3.0, overlap::T=1.5, n_steps::Int=500_000) where T
+function run_window_sampling(sys::SystemParameters{T}, sim_r_cut::T, dr::T; win_width::T=3.0, overlap::T=1.5, n_steps::Int=500_000) where T
     rng = Xoshiro(123)
-    starts = range(2.0, step=win_width - overlap, stop=r_cut - win_width)
-    n_total_bins = ceil(Int, (r_cut + 5.0) / dr)
+    # We simulate further out than we actually need to avoid right-boundary drops
+    starts = range(2.0, step=win_width - overlap, stop=sim_r_cut - win_width)
+    n_total_bins = ceil(Int, (sim_r_cut + 5.0) / dr)
     master_hist = zeros(T, n_total_bins)
     
-    # Run Window 1 
     println("Running Window 1: [$(starts[1]), $(starts[1] + win_width)] Å")
     L_1, R_1 = run_window(sys, starts[1], starts[1] + overlap, starts[1] + win_width, dr, n_steps, rng)
     
-    # The total integrated probability is the SUM of the disjoint pieces of COM
     master_hist[1:length(L_1)] .+= L_1
     current_R = zeros(T, n_total_bins)
     current_R[1:length(R_1)] .= R_1
@@ -209,7 +228,6 @@ function run_window_sampling(sys::SystemParameters{T}, r_cut::T, dr::T; win_widt
         L_i[1:length(L_i_raw)] .= L_i_raw
         R_i[1:length(R_i_raw)] .= R_i_raw
         
-        # Equation 4.49: Least squares fit
         num, den = zero(T), zero(T)
         for j in 1:n_total_bins
             num += current_R[j] * L_i[j]
@@ -220,19 +238,17 @@ function run_window_sampling(sys::SystemParameters{T}, r_cut::T, dr::T; win_widt
         L_i_scaled = L_i .* alpha
         R_i_scaled = R_i .* alpha
         
-        # Equation 4.50: Blend overlapping region
         C_i = zeros(T, n_total_bins)
         for j in 1:n_total_bins
-            v1 = current_R[j]      # Window(i-1, Right)
-            v2 = L_i_scaled[j]     # Window(i, Left)
+            v1 = current_R[j]      
+            v2 = L_i_scaled[j]     
             
-            # Robust mathematical blending avoiding division by zero
             if v1 == 0 && v2 > 0
                 C_i[j] = v2
             elseif v2 == 0 && v1 > 0
                 C_i[j] = v1
             elseif v1 > 0 && v2 > 0
-                denom = v1 + alpha^2 * (L_i[j]) # Use raw L_i here based on thesis definition
+                denom = v1 + alpha^2 * (L_i[j]) 
                 beta = (alpha^2 * L_i[j]) / denom
                 C_i[j] = beta * v1 + (1 - beta) * v2
             end
@@ -243,17 +259,11 @@ function run_window_sampling(sys::SystemParameters{T}, r_cut::T, dr::T; win_widt
     end
     master_hist .+= current_R
     
-    # Normalize securely based on safe flat region
-    idx_14 = floor(Int, 14.0 / dr)
-    idx_17 = floor(Int, 17.0 / dr)
-    scale = mean(master_hist[idx_14:idx_17])
-    master_hist .*= (scale > 0 ? 1.0 / scale : 1.0)
-    
     return master_hist
 end
 
 # ======================================================================
-# 5. Output & Padding (Eq 4.51 limit)
+# 5. Output & Padding
 # ======================================================================
 
 function generate_final_results()
@@ -261,35 +271,43 @@ function generate_final_results()
     sys = SystemParameters(T_type(65.0), T_type(0.07398), T_type(3.314), T_type(1.1))
     
     dr = 0.1
-    r_cut = 20.0
-    r_sphere = 25.0
+    # We want valid data strictly up to 20.0
+    r_target = 20.0 
+    
+    # We over-simulate Direct and Window out to 25.0 to eliminate boundary clipping
+    sim_r_cut = 25.0 
+    
     ngrid = 2048
     
     println("--- Starting Direct Sampling Validation ---")
-    direct_AA = run_direct_sampling(sys, 4_000_000, r_cut, r_sphere, dr)
+    direct_AA = run_direct_sampling(sys, 20_000, sim_r_cut, dr) # 20,000 steps * 250 bins = 5M configs
     
     println("--- Starting Window Sampling ---")
-    window_AA = run_window_sampling(sys, r_cut, dr; win_width=3.0, overlap=1.5, n_steps=500_000)
+    window_AA = run_window_sampling(sys, sim_r_cut, dr; win_width=3.0, overlap=1.5, n_steps=50_000_000)
     
-    # Pad to target ngrid (204.8 Å) with exactly 1.0 
+    # As per thesis, Window sampling loses absolute partition function scaling.
+    # We pin it to 1.0 using the over-simulated flat tail before truncation.
+    idx_18 = floor(Int, 18.0 / dr)
+    idx_20 = floor(Int, 20.0 / dr)
+    scale = mean(window_AA[idx_18:idx_20])
+    window_AA .*= (scale > 0 ? 1.0 / scale : 1.0)
+    
+    # Pad both out to ngrid (204.8 Å) with exactly 1.0
     r_grid = collect(1:ngrid) .* dr
-    
     final_direct_AA = ones(T_type, ngrid)
     final_window_AA = ones(T_type, ngrid)
     
-    # Apply calculated results up to r_cut (20.0 Angstroms)
-    len_cut = floor(Int, r_cut / dr)
-    final_direct_AA[1:len_cut] .= direct_AA[1:len_cut]
-    final_window_AA[1:len_cut] .= window_AA[1:len_cut]
+    # Truncate at exactly 20.0 so we drop the messy right-edge boundary of the 25.0 simulation
+    len_target = floor(Int, r_target / dr)
+    final_direct_AA[1:len_target] .= direct_AA[1:len_target]
+    final_window_AA[1:len_target] .= window_AA[1:len_target]
     
     df = DataFrame(r_Angstrom=r_grid, g_AA_Direct=final_direct_AA, g_AA_Window=final_window_AA)
     CSV.write("dimer_rdf_results.csv", df)
     println("Results saved to dimer_rdf_results.csv")
     
-    # FIX for WSL Headless Display
     ENV["GKSwstype"] = "100" 
     
-    # Plot out to 25 Å to verify it pins exactly to 1.0 cleanly
     plot_len = floor(Int, 25.0 / dr)
     p = plot(r_grid[20:plot_len], final_direct_AA[20:plot_len], label="Direct Sampling (g_AA)", 
              lw=2, alpha=0.6, xlabel="r (Å)", ylabel="g(r)", title="N2 Dimer RDF Validation")
